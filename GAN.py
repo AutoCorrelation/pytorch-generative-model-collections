@@ -5,8 +5,7 @@ import torch.optim as optim
 from dataloader import dataloader
 
 class generator(nn.Module):
-    # Network Architecture is exactly same as in infoGAN (https://arxiv.org/abs/1606.03657)
-    # Architecture : FC1024_BR-FC7x7x128_BR-(64)4dc2s_BR-(1)4dc2s_S
+    # Network Architecture with fully connected layers only
     def __init__(self, input_dim=100, output_dim=1, input_size=32):
         super(generator, self).__init__()
         self.input_dim = input_dim
@@ -14,57 +13,50 @@ class generator(nn.Module):
         self.input_size = input_size
 
         self.fc = nn.Sequential(
-            nn.Linear(self.input_dim, 1024),
+            nn.Linear(self.input_dim, 256),
+            nn.BatchNorm1d(256),
+            nn.ReLU(),
+            nn.Linear(256, 512),
+            nn.BatchNorm1d(512),
+            nn.ReLU(),
+            nn.Linear(512, 1024),
             nn.BatchNorm1d(1024),
             nn.ReLU(),
-            nn.Linear(1024, 128 * (self.input_size // 4) * (self.input_size // 4)),
-            nn.BatchNorm1d(128 * (self.input_size // 4) * (self.input_size // 4)),
-            nn.ReLU(),
-        )
-        self.deconv = nn.Sequential(
-            nn.ConvTranspose2d(128, 64, 4, 2, 1),
-            nn.BatchNorm2d(64),
-            nn.ReLU(),
-            nn.ConvTranspose2d(64, self.output_dim, 4, 2, 1),
+            nn.Linear(1024, self.output_dim * self.input_size * self.input_size),
             nn.Tanh(),
         )
         utils.initialize_weights(self)
 
     def forward(self, input):
         x = self.fc(input)
-        x = x.view(-1, 128, (self.input_size // 4), (self.input_size // 4))
-        x = self.deconv(x)
+        x = x.view(-1, self.output_dim, self.input_size, self.input_size)
 
         return x
 
 class discriminator(nn.Module):
-    # Network Architecture is exactly same as in infoGAN (https://arxiv.org/abs/1606.03657)
-    # Architecture : (64)4c2s-(128)4c2s_BL-FC1024_BL-FC1_S
+    # Network Architecture with fully connected layers only
     def __init__(self, input_dim=1, output_dim=1, input_size=32):
         super(discriminator, self).__init__()
         self.input_dim = input_dim
         self.output_dim = output_dim
         self.input_size = input_size
 
-        self.conv = nn.Sequential(
-            nn.Conv2d(self.input_dim, 64, 4, 2, 1),
-            nn.LeakyReLU(0.2),
-            nn.Conv2d(64, 128, 4, 2, 1),
-            nn.BatchNorm2d(128),
-            nn.LeakyReLU(0.2),
-        )
         self.fc = nn.Sequential(
-            nn.Linear(128 * (self.input_size // 4) * (self.input_size // 4), 1024),
-            nn.BatchNorm1d(1024),
+            nn.Linear(self.input_dim * self.input_size * self.input_size, 1024),
             nn.LeakyReLU(0.2),
-            nn.Linear(1024, self.output_dim),
+            nn.Linear(1024, 512),
+            nn.BatchNorm1d(512),
+            nn.LeakyReLU(0.2),
+            nn.Linear(512, 256),
+            nn.BatchNorm1d(256),
+            nn.LeakyReLU(0.2),
+            nn.Linear(256, self.output_dim),
             nn.Sigmoid(),
         )
         utils.initialize_weights(self)
 
     def forward(self, input):
-        x = self.conv(input)
-        x = x.view(-1, 128 * (self.input_size // 4) * (self.input_size // 4))
+        x = input.view(-1, self.input_dim * self.input_size * self.input_size)
         x = self.fc(x)
 
         return x
@@ -93,6 +85,7 @@ class GAN(object):
         self.D = discriminator(input_dim=data.shape[1], output_dim=1, input_size=self.input_size)
         self.G_optimizer = optim.Adam(self.G.parameters(), lr=args.lrG, betas=(args.beta1, args.beta2))
         self.D_optimizer = optim.Adam(self.D.parameters(), lr=args.lrD, betas=(args.beta1, args.beta2))
+
 
         if self.gpu_mode:
             self.G.cuda()
@@ -138,21 +131,22 @@ class GAN(object):
                 if self.gpu_mode:
                     x_, z_ = x_.cuda(), z_.cuda()
 
-                # update D network
-                self.D_optimizer.zero_grad()
+                # update D network (every 2 iterations)
+                if iter % 2 == 0:
+                    self.D_optimizer.zero_grad()
 
-                D_real = self.D(x_)
-                D_real_loss = self.BCE_loss(D_real, self.y_real_)
+                    D_real = self.D(x_)
+                    D_real_loss = self.BCE_loss(D_real, self.y_real_)
 
-                G_ = self.G(z_)
-                D_fake = self.D(G_)
-                D_fake_loss = self.BCE_loss(D_fake, self.y_fake_)
+                    G_ = self.G(z_)
+                    D_fake = self.D(G_)
+                    D_fake_loss = self.BCE_loss(D_fake, self.y_fake_)
 
-                D_loss = D_real_loss + D_fake_loss
-                self.train_hist['D_loss'].append(D_loss.item())
+                    D_loss = D_real_loss + D_fake_loss
+                    self.train_hist['D_loss'].append(D_loss.item())
 
-                D_loss.backward()
-                self.D_optimizer.step()
+                    D_loss.backward()
+                    self.D_optimizer.step()
 
                 # update G network
                 self.G_optimizer.zero_grad()
@@ -170,8 +164,9 @@ class GAN(object):
                           ((epoch + 1), (iter + 1), self.data_loader.dataset.__len__() // self.batch_size, D_loss.item(), G_loss.item()))
 
             self.train_hist['per_epoch_time'].append(time.time() - epoch_start_time)
-            with torch.no_grad():
-                self.visualize_results((epoch+1))
+            if ((epoch + 1) % 5) == 0:
+                with torch.no_grad():
+                    self.visualize_results((epoch+1))
 
         self.train_hist['total_time'].append(time.time() - start_time)
         print("Avg one epoch time: %.2f, total %d epochs time: %.2f" % (np.mean(self.train_hist['per_epoch_time']),
